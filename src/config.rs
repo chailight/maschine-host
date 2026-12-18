@@ -1,6 +1,7 @@
 use crate::model::{
     CcTarget, ControlCategory, Destination, EncoderKind, EncoderMapping, EncoderPage, Group,
-    GroupId, HostConfig, LogLevel, MidiPortConfig, NoteScale, PadMode, PadProfile, PadType,
+    GroupId, GroupPatterns, HostConfig, LogLevel, MidiPortConfig, NoteScale, PadMode, PadProfile,
+    PadType, PatternEvent, PatternSlot,
     ParamScope, SampleAssignment, SampleZone, ScaleName, TriggerPolicy, ValueFormat, VelocityCurve,
     ENCODER_COUNT, default_group_color, GROUP_COUNT, PAD_COUNT,
 };
@@ -786,6 +787,7 @@ fn validate(raw: RawConfig) -> Result<HostConfig, Vec<ConfigIssue>> {
         schema_version: raw.schema_version,
         midi_outputs,
         groups,
+        patterns: std::array::from_fn(|_| GroupPatterns::default()),
         encoder_pages: pages,
         categories,
         log_level,
@@ -795,6 +797,246 @@ fn validate(raw: RawConfig) -> Result<HostConfig, Vec<ConfigIssue>> {
         buffer_frames,
         polyphony,
     })
+}
+
+/// Read `patterns.json`. Groups are in pad order. A missing slot is empty.
+pub fn load_patterns(text: &str) -> Result<[GroupPatterns; GROUP_COUNT], String> {
+    let value = parse_json(text)?;
+    let groups = value
+        .object_get("groups")
+        .ok_or_else(|| "patterns.json needs a groups array".to_string())?;
+    let Json::Array(groups) = groups else {
+        return Err("patterns.json groups must be an array".to_string());
+    };
+    let mut patterns = std::array::from_fn(|_| GroupPatterns::default());
+    for (index, group) in groups.iter().take(GROUP_COUNT).enumerate() {
+        let slots = group
+            .object_get("slots")
+            .ok_or_else(|| format!("group {index} needs slots"))?;
+        let Json::Array(slots) = slots else {
+            return Err(format!("group {index} slots must be an array"));
+        };
+        if slots.len() > PAD_COUNT {
+            return Err(format!("group {index} has more than {PAD_COUNT} slots"));
+        }
+        for (slot_index, slot) in slots.iter().enumerate() {
+            if matches!(slot, Json::Null) {
+                continue;
+            }
+            let loop_ticks = slot
+                .object_get("loop")
+                .and_then(Json::as_u32)
+                .ok_or_else(|| format!("group {index} slot {slot_index} needs a loop"))?;
+            let events = slot
+                .object_get("events")
+                .ok_or_else(|| format!("group {index} slot {slot_index} needs events"))?;
+            let Json::Array(events) = events else {
+                return Err(format!(
+                    "group {index} slot {slot_index} events must be an array"
+                ));
+            };
+            let mut parsed = Vec::with_capacity(events.len());
+            for event in events {
+                let note = event_u8(event, "note")?;
+                let velocity = event_u8(event, "velocity")?;
+                let start = event
+                    .object_get("start")
+                    .and_then(Json::as_u32)
+                    .ok_or_else(|| "an event needs a start".to_string())?;
+                let length = event
+                    .object_get("length")
+                    .and_then(Json::as_u32)
+                    .filter(|length| *length > 0)
+                    .ok_or_else(|| "an event needs a length".to_string())?;
+                parsed.push(PatternEvent {
+                    note,
+                    velocity,
+                    start,
+                    length,
+                });
+            }
+            if parsed.is_empty() {
+                continue;
+            }
+            patterns[index].slots[slot_index] = Some(PatternSlot {
+                loop_ticks,
+                events: parsed,
+            });
+        }
+    }
+    Ok(patterns)
+}
+
+fn event_u8(value: &Json, key: &str) -> Result<u8, String> {
+    value
+        .object_get(key)
+        .and_then(Json::as_u32)
+        .and_then(|number| u8::try_from(number).ok())
+        .filter(|number| *number <= 127)
+        .ok_or_else(|| format!("an event needs a {key} from 0 to 127"))
+}
+
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Number(u32),
+    Text(#[allow(dead_code)] String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn object_get(&self, key: &str) -> Option<&Json> {
+        let Json::Object(fields) = self else {
+            return None;
+        };
+        fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        match self {
+            Json::Number(value) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+fn parse_json(text: &str) -> Result<Json, String> {
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        index: 0,
+    };
+    let value = parser.value()?;
+    parser.skip();
+    if parser.index != parser.bytes.len() {
+        return Err("patterns.json has trailing text".to_string());
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    index: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip(&mut self) {
+        while self.index < self.bytes.len() && self.bytes[self.index].is_ascii_whitespace() {
+            self.index += 1;
+        }
+    }
+
+    fn value(&mut self) -> Result<Json, String> {
+        self.skip();
+        let byte = *self
+            .bytes
+            .get(self.index)
+            .ok_or_else(|| "patterns.json ended early".to_string())?;
+        match byte {
+            b'n' => self.literal(b"null", Json::Null),
+            b'"' => Ok(Json::Text(self.string()?)),
+            b'[' => self.array(),
+            b'{' => self.object(),
+            b'0'..=b'9' => self.number(),
+            _ => Err("patterns.json has an unexpected character".to_string()),
+        }
+    }
+
+    fn literal(&mut self, text: &[u8], value: Json) -> Result<Json, String> {
+        if self.bytes[self.index..].starts_with(text) {
+            self.index += text.len();
+            Ok(value)
+        } else {
+            Err("patterns.json has an unexpected character".to_string())
+        }
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.index;
+        while self.index < self.bytes.len() && self.bytes[self.index].is_ascii_digit() {
+            self.index += 1;
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.index]).unwrap_or("");
+        let value = text
+            .parse::<u32>()
+            .map_err(|_| "patterns.json has a number that is too large".to_string())?;
+        Ok(Json::Number(value))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.index += 1;
+        let start = self.index;
+        while self.index < self.bytes.len() && self.bytes[self.index] != b'"' {
+            if self.bytes[self.index] == b'\\' {
+                return Err("patterns.json strings do not use escapes".to_string());
+            }
+            self.index += 1;
+        }
+        if self.index >= self.bytes.len() {
+            return Err("patterns.json has an unterminated string".to_string());
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.index])
+            .map_err(|_| "patterns.json has a non-utf8 string".to_string())?
+            .to_string();
+        self.index += 1;
+        Ok(text)
+    }
+
+    fn array(&mut self) -> Result<Json, String> {
+        self.index += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip();
+            if self.bytes.get(self.index) == Some(&b']') {
+                self.index += 1;
+                break;
+            }
+            if !items.is_empty() {
+                self.comma()?;
+            }
+            items.push(self.value()?);
+        }
+        Ok(Json::Array(items))
+    }
+
+    fn object(&mut self) -> Result<Json, String> {
+        self.index += 1;
+        let mut fields = Vec::new();
+        loop {
+            self.skip();
+            if self.bytes.get(self.index) == Some(&b'}') {
+                self.index += 1;
+                break;
+            }
+            if !fields.is_empty() {
+                self.comma()?;
+            }
+            self.skip();
+            if self.bytes.get(self.index) != Some(&b'"') {
+                return Err("patterns.json object key must be a string".to_string());
+            }
+            let key = self.string()?;
+            self.skip();
+            if self.bytes.get(self.index) != Some(&b':') {
+                return Err("patterns.json object needs a colon".to_string());
+            }
+            self.index += 1;
+            fields.push((key, self.value()?));
+        }
+        Ok(Json::Object(fields))
+    }
+
+    fn comma(&mut self) -> Result<(), String> {
+        self.skip();
+        if self.bytes.get(self.index) != Some(&b',') {
+            return Err("patterns.json is missing a comma".to_string());
+        }
+        self.index += 1;
+        Ok(())
+    }
 }
 
 fn note_scale_for(mode: PadMode, scale: &RawNoteScale) -> Result<NoteScale, String> {

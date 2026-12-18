@@ -412,11 +412,51 @@ impl LogLevel {
     }
 }
 
+/// One stored hit. Ticks are MIDI clocks: a 4/4 bar is 96.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternEvent {
+    pub note: u8,
+    pub velocity: u8,
+    pub start: u32,
+    pub length: u32,
+}
+
+/// A pattern slot that has at least one note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternSlot {
+    pub loop_ticks: u32,
+    pub events: Vec<PatternEvent>,
+}
+
+/// Sixteen slots for one group, in pattern order. Empty slots are absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupPatterns {
+    pub slots: [Option<PatternSlot>; PAD_COUNT],
+}
+
+impl Default for GroupPatterns {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl GroupPatterns {
+    pub fn first_filled(&self) -> Option<u8> {
+        self.slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|slot| !slot.events.is_empty()))
+            .map(|index| index as u8)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostConfig {
     pub schema_version: u32,
     pub midi_outputs: Vec<MidiPortConfig>,
     pub groups: [Group; GROUP_COUNT],
+    pub patterns: [GroupPatterns; GROUP_COUNT],
     pub encoder_pages: Vec<EncoderPage>,
     pub categories: Vec<ControlCategory>,
     pub log_level: LogLevel,
@@ -446,7 +486,8 @@ pub enum ButtonGesture {
 /// Buttons that light one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioSet {
-    /// Scene, Pattern, Navigate, Duplicate, Select, Solo, Mute.
+    /// Scene, Navigate, Duplicate, and Select. Pattern is a separate toggle.
+    /// Mute and Solo are held, so they are not in this set.
     PadModes,
     /// Volume, Swing, Tempo, and Note Repeat.
     Perform,
@@ -613,14 +654,12 @@ impl SilkButton {
             | SilkButton::Swing
             | SilkButton::Tempo
             | SilkButton::NoteRepeat => ButtonGesture::Radio(RadioSet::Perform),
-            SilkButton::PadMode => ButtonGesture::Toggle,
+            SilkButton::PadMode | SilkButton::Pattern => ButtonGesture::Toggle,
             SilkButton::Scene
-            | SilkButton::Pattern
             | SilkButton::Navigate
             | SilkButton::Duplicate
-            | SilkButton::Select
-            | SilkButton::Solo
-            | SilkButton::Mute => ButtonGesture::Radio(RadioSet::PadModes),
+            | SilkButton::Select => ButtonGesture::Radio(RadioSet::PadModes),
+            SilkButton::Solo | SilkButton::Mute => ButtonGesture::Momentary,
             _ => ButtonGesture::Momentary,
         }
     }
@@ -683,6 +722,14 @@ pub enum ControlId {
     OctaveUp,
     OctaveDown,
     Button(SilkButton),
+    /// MIDI clock, one musical tick.
+    Clock,
+    /// MIDI Start. Resets the clock and begins the selected patterns.
+    Start,
+    /// MIDI Continue. Resumes from the current tick.
+    Continue,
+    /// MIDI Stop. Ends scheduling and releases pattern notes.
+    Stop,
 }
 
 impl fmt::Display for ControlId {
@@ -697,6 +744,10 @@ impl fmt::Display for ControlId {
             ControlId::OctaveUp => write!(f, "octave_up"),
             ControlId::OctaveDown => write!(f, "octave_down"),
             ControlId::Button(button) => write!(f, "{}", button.name()),
+            ControlId::Clock => write!(f, "clock"),
+            ControlId::Start => write!(f, "start"),
+            ControlId::Continue => write!(f, "continue"),
+            ControlId::Stop => write!(f, "stop"),
         }
     }
 }
@@ -769,6 +820,14 @@ pub struct MidiMessage {
 }
 
 impl MidiMessage {
+    pub fn pattern_note(port: &str, channel: u8, note: u8, velocity: u8) -> Self {
+        Self {
+            port: port.to_string(),
+            bytes: [0x90 | channel_nibble(channel), note, velocity],
+            confirm_pad: None,
+        }
+    }
+
     pub fn note_on(port: &str, channel: u8, note: u8, velocity: u8, pad: u8) -> Self {
         Self {
             port: port.to_string(),

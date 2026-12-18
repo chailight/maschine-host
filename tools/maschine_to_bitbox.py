@@ -9,6 +9,7 @@ length-prefixed text. Sample files are resolved from the sibling
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import struct
@@ -96,15 +97,40 @@ class Sound:
     name: str
     samples: list[Sample] = field(default_factory=list)
     unsupported: bool = False
+    origin: int = 0
+
+
+@dataclass
+class PatternEvent:
+    note: int
+    velocity: int
+    start: int
+    length: int
+
+
+@dataclass
+class PatternSlot:
+    """One pattern, in host ticks. A bar is 96 of those ticks."""
+
+    loop: int
+    events: list[PatternEvent]
+
+
+def _empty_patterns() -> list[PatternSlot | None]:
+    return [None] * 16
 
 
 @dataclass
 class Group:
     name: str | None
     sounds: list[Sound] = field(default_factory=list)
+    patterns: list[PatternSlot | None] = field(default_factory=_empty_patterns)
 
     def sampled_sounds(self) -> list[Sound]:
         return [sound for sound in self.sounds if sound.samples]
+
+    def has_patterns(self) -> bool:
+        return any(slot is not None for slot in self.patterns)
 
 
 @dataclass
@@ -133,6 +159,7 @@ class ExportReport:
     overflow_sounds: list[str]
     unsupported: list[str]
     missing: list[str]
+    sample_folder: Path | None = None
 
 
 def encode_string(text: str) -> bytes:
@@ -192,11 +219,31 @@ def iter_strings(data: bytes):
                     yield start, end, text
                     index = end
                     continue
+        # A later sample path keeps the directory it shares with the previous
+        # one and stores only the remainder, framed as 01 01 01 <len> <text>.
+        if (
+            index + 4 < size
+            and data[index] == 1
+            and data[index + 1] == 1
+            and data[index + 2] == 1
+        ):
+            length = data[index + 3]
+            start = index + 4
+            if 4 <= length <= 255 and start + length <= size:
+                raw = data[start : start + length]
+                if _printable(raw) and raw.endswith(b".wav") and (b"/" in raw or b"\\" in raw):
+                    yield start, start + length, raw.decode("utf-8")
+                    index = start + length
+                    continue
         index += 1
 
 
 def _printable(raw: bytes) -> bool:
     return all(32 <= byte < 127 for byte in raw)
+
+
+def _sample_path(text: str) -> bool:
+    return text.endswith(".wav") and ("/" in text or "\\" in text)
 
 
 def note_from_filename(name: str) -> int | None:
@@ -329,10 +376,234 @@ def _engine_name(text: str) -> str | None:
     return class_name
 
 
+# Maschine stores pattern time at 960 pulses per quarter note. The host
+# counts MIDI clocks, 24 per quarter, so one host tick is 40 file ticks.
+FILE_TICKS_PER_HOST_TICK = 40
+
+
+def _host_ticks(value: int) -> int:
+    return (value + FILE_TICKS_PER_HOST_TICK // 2) // FILE_TICKS_PER_HOST_TICK
+
+
+def _read_vint(data: bytes, index: int) -> tuple[int, int] | None:
+    if index >= len(data):
+        return None
+    tag = data[index]
+    index += 1
+    if tag == 0:
+        return 0, index
+    width = {1: 1, 2: 2, 3: 3, 4: 4}.get(tag)
+    if width is None or index + width > len(data):
+        return None
+    return int.from_bytes(data[index : index + width], "little"), index + width
+
+
+def _try_note(data: bytes, index: int) -> tuple[int, int, int, int, int] | None:
+    """One stored note: start, a marker, object ids, then length, note, velocity.
+
+    A tag byte can also be read as the start of the following value, which
+    shifts the start time. When both alignments describe the same note, the
+    later one is the time Maschine exports.
+    """
+    direct = _note_at(data, index)
+    shifted = _note_at(data, index + 1)
+    if (
+        direct
+        and shifted
+        and shifted[1] < direct[1]
+        and shifted[2] == direct[2]
+        and shifted[4] == direct[4]
+    ):
+        return index + 1, shifted[0], shifted[1], shifted[2], shifted[3], shifted[4]
+    if direct is None:
+        return None
+    end, start, note, velocity, length = direct
+    return index, end, start, note, velocity, length
+
+
+def _note_at(data: bytes, index: int) -> tuple[int, int, int, int, int] | None:
+    read = _read_vint(data, index)
+    if read is None:
+        return None
+    start, cursor = read
+    if not 0 <= start < 500_000:
+        return None
+    marker = _read_vint(data, cursor)
+    if marker is None or marker[0] not in (132, 163):
+        return None
+    cursor = marker[1]
+    ids = 0
+    for _ in range(3):
+        step = _read_vint(data, cursor)
+        if step is None or step[0] <= 255:
+            break
+        ids += 1
+        cursor = step[1]
+    if ids < 2:
+        return None
+    flag = _read_vint(data, cursor)
+    if flag is None or flag[0] not in (0, 1):
+        return None
+    cursor = flag[1]
+    fields = []
+    for _ in range(4):
+        step = _read_vint(data, cursor)
+        if step is None:
+            return None
+        fields.append(step[0])
+        cursor = step[1]
+    length, note, velocity, reference = fields
+    if not (0 < velocity <= 127 and 40 < length < 200_000 and 1 <= note <= 127 and reference > 255):
+        return None
+    return cursor, start, note, velocity, length
+
+
+def _pattern_notes(data: bytes) -> list[tuple[int, int, int, int, int]]:
+    """File offset, start, note, velocity, and length, in file ticks."""
+    notes = []
+    index = 0
+    while index < len(data):
+        parsed = _try_note(data, index)
+        if parsed is None:
+            index += 1
+            continue
+        at, end, start, note, velocity, length = parsed
+        notes.append((at, start, note, velocity, length))
+        index = end
+    return notes
+
+
+def _downbeat(data: bytes, at: int) -> tuple[int, int, int, int] | None:
+    """A note at tick 0 stored without its start, immediately before `at`."""
+    for origin in range(max(0, at - 48), at):
+        cursor = origin
+        ids = 0
+        for _ in range(3):
+            step = _read_vint(data, cursor)
+            if step is None or step[0] <= 255:
+                break
+            ids += 1
+            cursor = step[1]
+        if ids < 2:
+            continue
+        flag = _read_vint(data, cursor)
+        if flag is None or flag[0] not in (0, 1):
+            continue
+        cursor = flag[1]
+        fields = []
+        complete = True
+        for _ in range(4):
+            step = _read_vint(data, cursor)
+            if step is None:
+                complete = False
+                break
+            fields.append(step[0])
+            cursor = step[1]
+        if not complete or cursor != at:
+            continue
+        length, note, velocity, reference = fields
+        if 0 < velocity <= 127 and 40 < length < 200_000 and 1 <= note <= 127 and reference > 255:
+            return note, velocity, 0, length
+    return None
+
+
+def _pattern_headers(data: bytes) -> list[tuple[int, int, int]]:
+    """File offset, slot index, loop length in file ticks."""
+    headers = []
+    for start, end, text in iter_strings(data):
+        match = re.fullmatch(r"Pattern (\d+)", text)
+        if not match:
+            continue
+        slot = int(match.group(1)) - 1
+        if not 0 <= slot < 16:
+            continue
+        values = []
+        cursor = end
+        for _ in range(7):
+            read = _read_vint(data, cursor)
+            if read is None:
+                values = []
+                break
+            value, cursor = read
+            values.append(value)
+        if len(values) < 7:
+            continue
+        loop = values[5]
+        if loop <= 0 or loop != values[6] or loop % FILE_TICKS_PER_HOST_TICK:
+            continue
+        headers.append((start, slot, loop))
+    return headers
+
+
+def _fill_patterns(data: bytes, spans: list[tuple[int, int, Group]]) -> None:
+    headers = _pattern_headers(data)
+    notes = _pattern_notes(data)
+    groups = [group for _start, _end, group in spans]
+    for index, (start, end, group) in enumerate(spans):
+        group.patterns = _empty_patterns()
+        own_headers = [item for item in headers if start <= item[0] < end]
+        own = [item for item in notes if start <= item[0] < end]
+        if own and all(item[1] != 0 for item in own):
+            opening = _downbeat(data, own[0][0])
+            if opening is not None:
+                note, velocity, event_start, length = opening
+                own.insert(0, (start, event_start, note, velocity, length))
+        if not own or not own_headers:
+            continue
+        last = max(item[1] for item in own)
+        best = None
+        best_score = (-1, 0)
+        for header in own_headers:
+            _at, slot, loop = header
+            inside = sum(1 for item in own if item[1] < loop)
+            score = (inside, -abs(loop - last))
+            if score > best_score:
+                best = header
+                best_score = score
+        if best is None or best_score[0] <= 0:
+            continue
+        _at, slot, loop = best
+        kept = []
+        for _offset, event_start, note, velocity, length in own:
+            if event_start >= loop:
+                continue
+            kept.append(
+                PatternEvent(
+                    _performed_note(groups, index, _offset, note),
+                    velocity,
+                    _host_ticks(event_start),
+                    max(1, _host_ticks(length)),
+                )
+            )
+        if kept:
+            kept.sort(key=lambda event: (event.start, event.note))
+            group.patterns[slot] = PatternSlot(_host_ticks(loop), kept)
+
+
+def _performed_note(groups: list[Group], index: int, offset: int, stored: int) -> int:
+    """Use a kit sound's pad note. A melodic group keeps the stored pitch."""
+    group = groups[index]
+    sampled = group.sampled_sounds()
+    if len(sampled) < 2:
+        return stored
+    owner = None
+    for sound in group.sounds:
+        if sound.origin <= offset:
+            owner = sound
+    if owner is None or owner not in sampled or is_multisample(owner):
+        return stored
+    placed = sum(1 for earlier in groups[:index] if earlier.sampled_sounds())
+    pad_notes = slot_notes(placed)
+    sound_index = sampled.index(owner)
+    if sound_index >= len(pad_notes):
+        return stored
+    return pad_notes[sound_index]
+
+
 def read_project(path: Path) -> Project:
     data = path.read_bytes()
     strings = list(iter_strings(data))
-    paths = [(start, end, text) for start, end, text in strings if text.startswith("/") and text.endswith(".wav")]
+    paths = [(start, end, text) for start, end, text in strings if _sample_path(text)]
     plugins = [start for start, _, text in strings if PLUGIN_ID.search(text)]
     patterns = [start for start, _, text in strings if re.fullmatch(r"Pattern \d+", text)]
     candidates = [(start, text) for start, _, text in strings if _candidate(text)]
@@ -378,9 +649,15 @@ def read_project(path: Path) -> Project:
                             bounced=bool(region and region[2]),
                         )
                     )
-        sounds.append((pos, Sound(name, _collapse(owned), unsupported=not owned)))
+        sounds.append((pos, Sound(name, _collapse(owned), unsupported=not owned, origin=pos)))
 
-    groups = _group_sounds(sounds, patterns)
+    grouped = _group_sounds(sounds, patterns)
+    spans: list[tuple[int, int, Group]] = []
+    for index, (start, group) in enumerate(grouped):
+        end = grouped[index + 1][0] if index + 1 < len(grouped) else len(data)
+        spans.append((start, end, group))
+    _fill_patterns(data, spans)
+    groups = [group for _start, _end, group in spans]
     missing: list[str] = []
     for group in groups:
         for sound in group.sounds:
@@ -407,42 +684,61 @@ def _collapse(samples: list[Sample]) -> list[Sample]:
     return kept
 
 
-def _group_sounds(sounds, patterns) -> list[Group]:
-    grouped: list[list[Sound]] = []
+def _group_sounds(sounds, patterns) -> list[tuple[int, Group]]:
+    grouped: list[tuple[int, list[Sound]]] = []
     current: list[Sound] = []
+    current_start: int | None = None
     pattern_index = 0
     for pos, sound in sounds:
         while pattern_index < len(patterns) and patterns[pattern_index] < pos:
-            if current:
-                grouped.append(current)
+            if current and current_start is not None:
+                grouped.append((current_start, current))
                 current = []
+                current_start = None
             pattern_index += 1
+        if current_start is None:
+            current_start = pos
         current.append(sound)
-    if current:
-        grouped.append(current)
+    if current and current_start is not None:
+        grouped.append((current_start, current))
 
-    groups: list[Group] = []
-    for items in grouped:
+    groups: list[tuple[int, Group]] = []
+    for start, items in grouped:
         name = None
         # A trailing plugin with no sample, after real sounds, is the group name
         # (the example stores "Abbrand Kit" that way).
         if len(items) >= 2 and items[-1].unsupported and any(item.samples for item in items[:-1]):
             name = items[-1].name
             items = items[:-1]
-        groups.append(Group(name, items))
+        groups.append((start, Group(name, items)))
     return groups
 
 
+def sample_folder(project_path: Path) -> Path:
+    return project_path.parent / f"{project_path.stem} Samples"
+
+
 def resolve_sample(project_path: Path, stored_path: str) -> Path | None:
-    """Find a wav under the sibling sample folder.
+    """Find a wav under the sibling sample folder, or at the stored path.
 
     The same file name can sit in the folder and again inside a subdirectory.
     The stored path says which one. The offsets beside that path belong to
     that file, so a shorter copy with the same name must not be used instead.
+    A project that was never saved with its samples still names the original
+    file. That path is used when the sibling folder has no copy.
     """
-    folder = project_path.parent / f"{project_path.stem} Samples"
-    if not folder.is_dir():
-        return None
+    folder = sample_folder(project_path)
+    if folder.is_dir():
+        found = _match_in_folder(folder, stored_path)
+        if found is not None:
+            return found
+    stored = Path(stored_path)
+    if stored.is_file():
+        return stored
+    return None
+
+
+def _match_in_folder(folder: Path, stored_path: str) -> Path | None:
     name = Path(stored_path).name
     matches = []
     direct = folder / name
@@ -558,6 +854,29 @@ def plan_group(group: Group, notes: list[int] | None = None) -> tuple[list[Place
     return placements, [], overflow
 
 
+def _write_patterns(path: Path, groups: list[list[PatternSlot | None]]) -> None:
+    """Slots beside the preset, in pad order. Empty slots stay null."""
+
+    def slot_json(slot: PatternSlot | None):
+        if slot is None:
+            return None
+        return {
+            "loop": slot.loop,
+            "events": [
+                {
+                    "note": event.note,
+                    "velocity": event.velocity,
+                    "start": event.start,
+                    "length": event.length,
+                }
+                for event in slot.events
+            ],
+        }
+
+    payload = {"groups": [{"slots": [slot_json(slot) for slot in patterns]} for patterns in groups]}
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def export_preset(
     project: Project,
     output_dir: Path | None = None,
@@ -583,6 +902,7 @@ def export_preset(
             session.remove(cell)
 
     placed_names: list[str] = []
+    placed_patterns: list[list[PatternSlot | None]] = []
     skipped: list[str] = []
     held: list[str] = []
     overflow: list[str] = []
@@ -611,6 +931,7 @@ def export_preset(
         row, column = PAD_SLOTS[slot_index]
         slot_index += 1
         placed_names.append(label)
+        placed_patterns.append(group.patterns)
         held.extend(f"{label}: {name}" for name in held_here)
         overflow.extend(f"{label}: {name}" for name in overflow_here)
         override = labels.get(str(slot_index)) or labels.get(label)
@@ -632,6 +953,7 @@ def export_preset(
     tree = ET.ElementTree(root)
     ET.indent(tree, space="    ")
     tree.write(preset_dir / "preset.xml", encoding="UTF-8", xml_declaration=True)
+    _write_patterns(preset_dir / "patterns.json", placed_patterns)
     installed = None
     if output_dir is not None:
         installed = _install_card(preset_dir, Path(output_dir), folder_name)
@@ -649,6 +971,7 @@ def export_preset(
         overflow,
         unsupported,
         list(project.missing),
+        sample_folder(project.source),
     )
 
 
@@ -967,7 +1290,10 @@ def prompt_names(project: Project) -> dict[str, str]:
 def _print_report(report: ExportReport) -> None:
     print(f"Wrote samples {report.samples}")
     print(f"Wrote preset {report.output / 'preset.xml'}")
-    print("Pads: " + ", ".join(report.placed_groups))
+    if report.placed_groups:
+        print("Pads: " + ", ".join(report.placed_groups))
+    else:
+        print("No samples were written.")
     if report.skipped_groups:
         print("Not placed: " + ", ".join(report.skipped_groups))
     if report.unsupported:
@@ -977,6 +1303,11 @@ def _print_report(report: ExportReport) -> None:
     if report.overflow_sounds:
         print("Past 16 kit notes: " + ", ".join(report.overflow_sounds))
     if report.missing:
+        folder = report.sample_folder
+        if folder is not None and not folder.is_dir():
+            print(f"Sample folder not found: {folder}")
+        elif folder is not None:
+            print(f"Not in {folder}:")
         print("Missing samples:")
         for stored in report.missing:
             print(f"  {stored}")

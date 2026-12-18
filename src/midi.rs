@@ -1,5 +1,6 @@
-use crate::model::MidiPortConfig;
+use crate::model::{ControlId, InputEvent, MidiPortConfig};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use midir::os::unix::VirtualOutput;
@@ -122,6 +123,79 @@ impl MidiSink for PlatformMidi {
                 .map_err(|error| MidiError::Send(error.to_string())),
             None => Err(MidiError::Unavailable(port.to_string())),
         }
+    }
+}
+
+/// Clock, Start, Continue, and Stop. Other bytes are ignored.
+pub fn realtime_input(bytes: &[u8]) -> Vec<InputEvent> {
+    bytes
+        .iter()
+        .filter_map(|byte| {
+            let control = match byte {
+                0xF8 => ControlId::Clock,
+                0xFA => ControlId::Start,
+                0xFB => ControlId::Continue,
+                0xFC => ControlId::Stop,
+                _ => return None,
+            };
+            Some(InputEvent::press(control, 0, 0))
+        })
+        .collect()
+}
+
+/// One MIDI input, kept open so clock and transport reach the scheduler.
+pub struct ClockInput {
+    pub name: String,
+    pending: Arc<Mutex<Vec<u8>>>,
+    _connection: midir::MidiInputConnection<()>,
+}
+
+impl ClockInput {
+    /// `preferred` is a port name. Without one, the first input is used.
+    pub fn open(preferred: Option<&str>) -> Result<Option<Self>, MidiError> {
+        let input = midir::MidiInput::new("maschine2-host")
+            .map_err(|error| MidiError::Backend(error.to_string()))?;
+        let ports = input.ports();
+        let port = if let Some(name) = preferred {
+            ports
+                .into_iter()
+                .find(|port| input.port_name(port).ok().as_deref() == Some(name))
+        } else {
+            ports.into_iter().next()
+        };
+        let Some(port) = port else {
+            return Ok(None);
+        };
+        let name = input
+            .port_name(&port)
+            .map_err(|error| MidiError::Backend(error.to_string()))?;
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::clone(&pending);
+        let connection = input
+            .connect(
+                &port,
+                "maschine2-host-clock",
+                move |_stamp, message, _| {
+                    if let Ok(mut queued) = queue.lock() {
+                        queued.extend_from_slice(message);
+                    }
+                },
+                (),
+            )
+            .map_err(|error| MidiError::Backend(error.to_string()))?;
+        Ok(Some(Self {
+            name,
+            pending,
+            _connection: connection,
+        }))
+    }
+
+    pub fn take_events(&self) -> Vec<InputEvent> {
+        let bytes = match self.pending.lock() {
+            Ok(mut queued) => std::mem::take(&mut *queued),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        realtime_input(&bytes)
     }
 }
 

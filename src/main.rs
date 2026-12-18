@@ -1,11 +1,11 @@
 use maschine2_host::adapter::{HardwareAdapter, UnavailableAdapter};
-use maschine2_host::config::load_yaml;
+use maschine2_host::config::{load_patterns, load_yaml};
 use maschine2_host::controller::Controller;
 use maschine2_host::hidmap::Assignment;
 use maschine2_host::hidopen::{self, ControllerLink};
 use maschine2_host::ledmap::{self, LampMap};
 use maschine2_host::panelmap::{self, PanelMap};
-use maschine2_host::midi::PlatformMidi;
+use maschine2_host::midi::{ClockInput, PlatformMidi};
 use maschine2_host::runtime::{self, apply_actions};
 use maschine2_host::sampler::{preload, Mixer};
 use std::env;
@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help") {
         println!(
-            "maschine2-host --config <file>\n  --self-check   run the mock acceptance scenario\n  --probe-audio  print the audio backend probe and MIDI port names\n  --capture-hid [seconds]  log raw MK2 HID input reports and emit no control events\n  --listen  print each confirmed pad, button, and encoder step\n  --light-check  light the bottom-left pad, then Group A, and store nothing\n  --panel-check  paint the left LCD only and store nothing\n  --hid-assignment <file>  confirmed control map, default docs/hid-assignment.yaml"
+            "maschine2-host --config <file>\n  --self-check   run the mock acceptance scenario\n  --probe-audio  print the audio backend probe and MIDI port names\n  --capture-hid [seconds]  log raw MK2 HID input reports and emit no control events\n  --listen  print each confirmed pad, button, and encoder step\n  --light-check  light the bottom-left pad, then Group A, and store nothing\n  --panel-check  paint the left LCD only and store nothing\n  --hid-assignment <file>  confirmed control map, default docs/hid-assignment.yaml\n  --patterns <file>  pattern slots, default patterns.json beside the config\n  --midi-in <name>  MIDI input that carries clock and transport"
         );
         return ExitCode::SUCCESS;
     }
@@ -113,7 +113,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let config = match load_yaml(&text) {
+    let mut config = match load_yaml(&text) {
         Ok(config) => config,
         Err(issues) => {
             for issue in issues {
@@ -122,6 +122,24 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let patterns_path = argument_value(&args, "--patterns")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(&config_path).with_file_name("patterns.json"));
+    if patterns_path.is_file() {
+        match fs::read_to_string(&patterns_path) {
+            Ok(body) => match load_patterns(&body) {
+                Ok(patterns) => config.patterns = patterns,
+                Err(error) => {
+                    eprintln!("{}: {error}", patterns_path.display());
+                    return ExitCode::from(1);
+                }
+            },
+            Err(error) => {
+                eprintln!("{}: {error}", patterns_path.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
     let midi = PlatformMidi::open(&config.midi_outputs);
     if let Some(error) = &midi.backend_error {
         eprintln!("MIDI backend {} error: {error}", midi.backend);
@@ -156,7 +174,21 @@ fn main() -> ExitCode {
         config.sample_rate,
         config.buffer_frames
     );
-    run(config, midi, mixer, assignment)
+    let clock = match ClockInput::open(argument_value(&args, "--midi-in")) {
+        Ok(Some(clock)) => {
+            eprintln!("MIDI clock input: {}", clock.name);
+            Some(clock)
+        }
+        Ok(None) => {
+            eprintln!("no MIDI input is open; patterns wait until a clock arrives");
+            None
+        }
+        Err(error) => {
+            eprintln!("MIDI clock input: {error}");
+            None
+        }
+    };
+    run(config, midi, mixer, assignment, clock)
 }
 
 fn run(
@@ -164,6 +196,7 @@ fn run(
     mut midi: PlatformMidi,
     mut mixer: Mixer,
     assignment: Assignment,
+    clock: Option<ClockInput>,
 ) -> ExitCode {
     let mut controller = Controller::new(config);
     let confirmed = assignment.len();
@@ -251,6 +284,20 @@ fn run(
         return ExitCode::from(1);
     }
     while !stop.load(Ordering::Relaxed) {
+        if let Some(clock) = &clock {
+            for event in clock.take_events() {
+                let report = runtime::dispatch(
+                    &mut controller,
+                    event,
+                    &mut midi,
+                    &mut mixer,
+                    adapter.as_mut(),
+                );
+                for error in report.errors {
+                    eprintln!("{error}");
+                }
+            }
+        }
         for event in adapter.poll() {
             let report = runtime::dispatch(
                 &mut controller,

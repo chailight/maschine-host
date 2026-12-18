@@ -3,7 +3,7 @@ use crate::model::{
     EncoderKind, EncoderMapping, GroupId, HeldNote, HostConfig, InputEvent, LogLevel, MidiMessage,
     NoteScale, OutputAction, PadMode, PadType, ParamScope, ParameterState, RadioSet, SamplerCommand,
     SamplerCommandKind, ScaleName, SilkButton, TriggerPolicy, ValueFormat, VelocityCurve,
-    ENCODER_COUNT, PAD_COUNT, SILK_BUTTON_COUNT,
+    ENCODER_COUNT, GROUP_COUNT, PAD_COUNT, SILK_BUTTON_COUNT,
 };
 use crate::sampler::select_zone;
 use std::collections::BTreeMap;
@@ -16,6 +16,73 @@ const RESET_FLASH_MS: u64 = 250;
 pub struct LogRecord {
     pub level: LogLevel,
     pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncMode {
+    Immediate,
+    Bar1,
+    Bar2,
+    Bar4,
+}
+
+impl SyncMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Immediate => "immed",
+            Self::Bar1 => "1 bar",
+            Self::Bar2 => "2 bar",
+            Self::Bar4 => "4 bar",
+        }
+    }
+
+    fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Bar1,
+            2 => Self::Bar2,
+            3 => Self::Bar4,
+            _ => Self::Immediate,
+        }
+    }
+
+    fn index(self) -> i32 {
+        match self {
+            Self::Immediate => 0,
+            Self::Bar1 => 1,
+            Self::Bar2 => 2,
+            Self::Bar4 => 3,
+        }
+    }
+
+    /// Clock count of one sync step. Immediate is every clock.
+    fn clocks(self) -> u64 {
+        match self {
+            Self::Immediate => 0,
+            Self::Bar1 => 96,
+            Self::Bar2 => 192,
+            Self::Bar4 => 384,
+        }
+    }
+
+    fn matches(self, tick: u64) -> bool {
+        match self.clocks() {
+            0 => true,
+            clocks => tick % clocks == 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotPending {
+    None,
+    Start(u8),
+    Stop,
+}
+
+struct PatternVoice {
+    group: usize,
+    note: u8,
+    off_tick: u64,
 }
 
 pub struct Controller {
@@ -43,6 +110,20 @@ pub struct Controller {
     lfo_last_ms: Option<u64>,
     lfo_last_sent: Option<(u8, u8)>,
     pub(crate) logs: Vec<LogRecord>,
+    sync: SyncMode,
+    sync_accum: i32,
+    /// Musical position. MIDI Start sets this to 0. Each clock adds one while running.
+    tick: u64,
+    transport: bool,
+    stop_all: bool,
+    selected: [Option<u8>; GROUP_COUNT],
+    playing: [Option<u8>; GROUP_COUNT],
+    pending: [SlotPending; GROUP_COUNT],
+    muted: [bool; GROUP_COUNT],
+    solo: Option<GroupId>,
+    solo_snapshot: Option<[bool; GROUP_COUNT]>,
+    position: [u32; GROUP_COUNT],
+    voices: Vec<PatternVoice>,
 }
 
 impl Controller {
@@ -76,6 +157,7 @@ impl Controller {
             .iter()
             .filter_map(|category| category.pages.first().copied())
             .collect();
+        let selected = std::array::from_fn(|group| config.patterns[group].first_filled());
         let mut button_on = [false; SILK_BUTTON_COUNT];
         let active_page = category_page.first().copied().unwrap_or(0);
         if !category_page.is_empty() {
@@ -112,7 +194,47 @@ impl Controller {
             lfo_last_ms: None,
             lfo_last_sent: None,
             logs: Vec::new(),
+            sync: SyncMode::Immediate,
+            sync_accum: 0,
+            tick: 0,
+            transport: false,
+            stop_all: false,
+            selected,
+            playing: [None; GROUP_COUNT],
+            pending: [SlotPending::None; GROUP_COUNT],
+            muted: [false; GROUP_COUNT],
+            solo: None,
+            solo_snapshot: None,
+            position: [0; GROUP_COUNT],
+            voices: Vec::new(),
         }
+    }
+
+    pub(crate) fn pattern_mode(&self) -> bool {
+        self.button_on[SilkButton::Pattern.index()]
+    }
+
+    pub(crate) fn sync_label(&self) -> &'static str {
+        self.sync.label()
+    }
+
+    pub(crate) fn group_is_muted(&self, id: GroupId) -> bool {
+        self.muted[id.index()]
+    }
+
+    /// `None` is an empty slot. `Some(false)` has notes and is idle. `Some(true)` is playing or waiting to start.
+    pub(crate) fn pattern_pad_state(&self, pad: usize) -> Option<bool> {
+        let group = self.active_group.index();
+        let filled = self.config.patterns[group].slots[pad]
+            .as_ref()
+            .is_some_and(|slot| !slot.events.is_empty());
+        if !filled {
+            return None;
+        }
+        let index = pad as u8;
+        let waiting = matches!(self.pending[group], SlotPending::Start(slot) if slot == index);
+        let playing = self.transport && self.playing[group] == Some(index);
+        Some(waiting || playing)
     }
 
     pub fn config(&self) -> &HostConfig {
@@ -286,6 +408,10 @@ impl Controller {
             ControlId::OctaveUp if event.action == ControlAction::Press => self.shift_octave(1),
             ControlId::OctaveDown if event.action == ControlAction::Press => self.shift_octave(-1),
             ControlId::Button(button) => self.silk_button(button, event.action),
+            ControlId::Clock if event.action == ControlAction::Press => self.on_clock(),
+            ControlId::Start if event.action == ControlAction::Press => self.midi_start(),
+            ControlId::Continue if event.action == ControlAction::Press => self.midi_continue(),
+            ControlId::Stop if event.action == ControlAction::Press => self.midi_stop(),
             _ => Vec::new(),
         }
     }
@@ -424,6 +550,12 @@ impl Controller {
                 "button ignored while the controller is disconnected".to_string(),
             )];
         }
+        if button == SilkButton::Play {
+            if action == ControlAction::Press {
+                return self.local_play();
+            }
+            return Vec::new();
+        }
         let changed = match button.gesture() {
             ButtonGesture::Momentary => match action {
                 ControlAction::Press => self.set_button(button, true),
@@ -439,6 +571,9 @@ impl Controller {
                         if !on {
                             self.retarget_pad_page();
                         }
+                    }
+                    if button == SilkButton::Pattern {
+                        self.sync_accum = 0;
                     }
                     changed
                 } else {
@@ -499,6 +634,12 @@ impl Controller {
         }
         let page = self.active_page;
         let release = self.release_clip_hold();
+        let mut actions = Vec::new();
+        if self.button_on[SilkButton::Mute.index()] {
+            actions.extend(self.toggle_mute(id));
+        } else if self.button_on[SilkButton::Solo.index()] {
+            actions.extend(self.solo_group(id));
+        }
         self.active_group = id;
         self.setup_accum = [0; ENCODER_COUNT];
         self.retarget_pad_page();
@@ -513,7 +654,8 @@ impl Controller {
                 .expect("pad retarget stays inside a category");
             debug_assert_eq!(self.config.categories[category].id, "PAD");
         }
-        release
+        actions.extend(release);
+        actions
     }
 
     fn shift_page(&mut self, delta: i32) -> Vec<OutputAction> {
@@ -565,6 +707,311 @@ impl Controller {
         Vec::new()
     }
 
+    fn local_play(&mut self) -> Vec<OutputAction> {
+        self.feedback_dirty = true;
+        if self.button_on[SilkButton::Play.index()] {
+            self.stop_all = true;
+            if !self.transport {
+                self.button_on[SilkButton::Play.index()] = false;
+                self.stop_all = false;
+                self.pending = [SlotPending::None; GROUP_COUNT];
+            }
+            return Vec::new();
+        }
+        self.arm_transport();
+        for group in 0..GROUP_COUNT {
+            if let Some(slot) = self.selected[group] {
+                self.pending[group] = SlotPending::Start(slot);
+            }
+        }
+        Vec::new()
+    }
+
+    fn pattern_pad(&mut self, pad: u8) -> Vec<OutputAction> {
+        let group = self.active_group.index();
+        let filled = self.config.patterns[group].slots[pad as usize]
+            .as_ref()
+            .is_some_and(|slot| !slot.events.is_empty());
+        if filled {
+            self.selected[group] = Some(pad);
+            self.pending[group] = SlotPending::Start(pad);
+            self.arm_transport();
+        } else {
+            self.pending[group] = SlotPending::Stop;
+        }
+        self.feedback_dirty = true;
+        Vec::new()
+    }
+
+    fn arm_transport(&mut self) {
+        self.transport = true;
+        self.stop_all = false;
+        self.button_on[SilkButton::Play.index()] = true;
+        self.feedback_dirty = true;
+    }
+
+    fn edit_sync(&mut self, delta: i32) {
+        self.sync_accum += delta;
+        let steps = self.sync_accum / SETUP_DETENTS;
+        if steps == 0 {
+            return;
+        }
+        self.sync_accum -= steps * SETUP_DETENTS;
+        let next = (self.sync.index() + steps).clamp(0, 3);
+        self.sync = SyncMode::from_index(next);
+        self.feedback_dirty = true;
+    }
+
+    fn on_clock(&mut self) -> Vec<OutputAction> {
+        if !self.transport {
+            return Vec::new();
+        }
+        self.tick = self.tick.saturating_add(1);
+        let mut actions = self.release_due();
+        let mut began = [false; GROUP_COUNT];
+        if self.sync.matches(self.tick) {
+            let (committed, started) = self.commit_pending();
+            actions.extend(committed);
+            began = started;
+        }
+        if !self.transport {
+            return actions;
+        }
+        for group in 0..GROUP_COUNT {
+            if began[group] {
+                continue;
+            }
+            let Some(slot) = self.playing[group] else {
+                continue;
+            };
+            let position = self.position[group];
+            if !self.muted[group] {
+                actions.extend(self.fire_at(group, slot, position));
+            }
+            let loop_ticks = self.loop_of(group, slot).max(1);
+            self.position[group] = (position + 1) % loop_ticks;
+        }
+        actions
+    }
+
+    fn commit_pending(&mut self) -> (Vec<OutputAction>, [bool; GROUP_COUNT]) {
+        let mut began = [false; GROUP_COUNT];
+        let mut actions = Vec::new();
+        if self.stop_all {
+            actions.extend(self.release_pattern_notes());
+            self.playing = [None; GROUP_COUNT];
+            self.pending = [SlotPending::None; GROUP_COUNT];
+            self.position = [0; GROUP_COUNT];
+            self.stop_all = false;
+            self.transport = false;
+            self.button_on[SilkButton::Play.index()] = false;
+            self.feedback_dirty = true;
+            return (actions, began);
+        }
+        for group in 0..GROUP_COUNT {
+            match self.pending[group] {
+                SlotPending::Start(slot) => {
+                    actions.extend(self.begin_slot(group, slot));
+                    began[group] = true;
+                }
+                SlotPending::Stop => {
+                    actions.extend(self.release_group(group));
+                    self.playing[group] = None;
+                    self.pending[group] = SlotPending::None;
+                    self.feedback_dirty = true;
+                }
+                SlotPending::None => {}
+            }
+        }
+        (actions, began)
+    }
+
+    fn begin_slot(&mut self, group: usize, slot: u8) -> Vec<OutputAction> {
+        let mut actions = self.release_group(group);
+        self.playing[group] = Some(slot);
+        self.pending[group] = SlotPending::None;
+        self.position[group] = 1;
+        self.feedback_dirty = true;
+        actions.extend(self.fire_at(group, slot, 0));
+        actions
+    }
+
+    fn midi_start(&mut self) -> Vec<OutputAction> {
+        let mut actions = self.release_pattern_notes();
+        self.tick = 0;
+        self.stop_all = false;
+        self.pending = [SlotPending::None; GROUP_COUNT];
+        self.playing = [None; GROUP_COUNT];
+        self.arm_transport();
+        for group in 0..GROUP_COUNT {
+            if let Some(slot) = self.selected[group] {
+                actions.extend(self.begin_slot(group, slot));
+            }
+        }
+        actions
+    }
+
+    fn midi_continue(&mut self) -> Vec<OutputAction> {
+        self.arm_transport();
+        Vec::new()
+    }
+
+    fn midi_stop(&mut self) -> Vec<OutputAction> {
+        let actions = self.release_pattern_notes();
+        self.transport = false;
+        self.stop_all = false;
+        self.pending = [SlotPending::None; GROUP_COUNT];
+        self.button_on[SilkButton::Play.index()] = false;
+        self.feedback_dirty = true;
+        actions
+    }
+
+    fn fire_at(&mut self, group: usize, slot: u8, position: u32) -> Vec<OutputAction> {
+        if self.muted[group] {
+            return Vec::new();
+        }
+        let hits = self.hits_at(group, slot, position);
+        let Some((port, channel)) = self.group_output(group) else {
+            return Vec::new();
+        };
+        let curve = self.config.groups[group].velocity_curve;
+        let mut actions = Vec::new();
+        for (note, velocity, length) in hits {
+            let velocity = curve.apply(velocity);
+            self.voices.push(PatternVoice {
+                group,
+                note,
+                off_tick: self.tick.saturating_add(u64::from(length)),
+            });
+            actions.push(OutputAction::Midi(MidiMessage::pattern_note(
+                &port, channel, note, velocity,
+            )));
+        }
+        actions
+    }
+
+    fn hits_at(&self, group: usize, slot: u8, position: u32) -> Vec<(u8, u8, u32)> {
+        let Some(pattern) = &self.config.patterns[group].slots[slot as usize] else {
+            return Vec::new();
+        };
+        pattern
+            .events
+            .iter()
+            .filter(|event| event.start == position)
+            .map(|event| (event.note, event.velocity, event.length))
+            .collect()
+    }
+
+    fn loop_of(&self, group: usize, slot: u8) -> u32 {
+        self.config.patterns[group].slots[slot as usize]
+            .as_ref()
+            .map(|pattern| pattern.loop_ticks)
+            .unwrap_or(1)
+    }
+
+    fn group_output(&self, group: usize) -> Option<(String, u8)> {
+        match &self.config.groups[group].destination {
+            Destination::Midi { port, channel } => Some((port.clone(), *channel)),
+            Destination::Sampler { .. } => None,
+        }
+    }
+
+    fn release_due(&mut self) -> Vec<OutputAction> {
+        let tick = self.tick;
+        let mut keep = Vec::new();
+        let mut actions = Vec::new();
+        for voice in std::mem::take(&mut self.voices) {
+            if voice.off_tick <= tick {
+                if let Some((port, channel)) = self.group_output(voice.group) {
+                    actions.push(OutputAction::Midi(MidiMessage::note_off(
+                        &port, channel, voice.note,
+                    )));
+                }
+            } else {
+                keep.push(voice);
+            }
+        }
+        self.voices = keep;
+        actions
+    }
+
+    fn release_group(&mut self, group: usize) -> Vec<OutputAction> {
+        let mut keep = Vec::new();
+        let mut actions = Vec::new();
+        for voice in std::mem::take(&mut self.voices) {
+            if voice.group == group {
+                if let Some((port, channel)) = self.group_output(group) {
+                    actions.push(OutputAction::Midi(MidiMessage::note_off(
+                        &port, channel, voice.note,
+                    )));
+                }
+            } else {
+                keep.push(voice);
+            }
+        }
+        self.voices = keep;
+        if !actions.is_empty() {
+            self.feedback_dirty = true;
+        }
+        actions
+    }
+
+    fn release_pattern_notes(&mut self) -> Vec<OutputAction> {
+        let mut actions = Vec::new();
+        for voice in std::mem::take(&mut self.voices) {
+            if let Some((port, channel)) = self.group_output(voice.group) {
+                actions.push(OutputAction::Midi(MidiMessage::note_off(
+                    &port, channel, voice.note,
+                )));
+            }
+        }
+        actions
+    }
+
+    fn toggle_mute(&mut self, id: GroupId) -> Vec<OutputAction> {
+        let index = id.index();
+        self.muted[index] = !self.muted[index];
+        self.feedback_dirty = true;
+        if self.muted[index] {
+            self.release_group(index)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn solo_group(&mut self, id: GroupId) -> Vec<OutputAction> {
+        let mut actions = Vec::new();
+        if self.solo == Some(id) {
+            if let Some(snapshot) = self.solo_snapshot.take() {
+                for group in 0..GROUP_COUNT {
+                    if snapshot[group] != self.muted[group] {
+                        self.muted[group] = snapshot[group];
+                        if snapshot[group] {
+                            actions.extend(self.release_group(group));
+                        }
+                    }
+                }
+            }
+            self.solo = None;
+            self.feedback_dirty = true;
+            return actions;
+        }
+        if self.solo_snapshot.is_none() {
+            self.solo_snapshot = Some(self.muted);
+        }
+        let original = self.solo_snapshot.map(|flags| flags[id.index()]).unwrap_or(false);
+        for group in 0..GROUP_COUNT {
+            let mute = if group == id.index() { original } else { true };
+            if mute && !self.muted[group] {
+                actions.extend(self.release_group(group));
+            }
+            self.muted[group] = mute;
+        }
+        self.solo = Some(id);
+        self.feedback_dirty = true;
+        actions
+    }
+
     fn pad(&mut self, pad: u8, event: InputEvent) -> Vec<OutputAction> {
         if pad >= PAD_COUNT as u8 {
             return vec![OutputAction::Error(format!("pad {pad} is outside 0-15"))];
@@ -582,12 +1029,18 @@ impl Controller {
                             .to_string(),
                     )];
                 }
+                if self.pattern_mode() {
+                    return self.pattern_pad(pad);
+                }
                 if self.clip_layer {
                     return self.clip_press(pad);
                 }
                 self.note_on(pad, event.value.clamp(1, 127) as u8, event.time_ms)
             }
             ControlAction::Release => {
+                if self.pattern_mode() {
+                    return Vec::new();
+                }
                 if self.clip_pads[pad as usize] {
                     return self.clip_release(pad);
                 }
@@ -748,6 +1201,13 @@ impl Controller {
             return vec![OutputAction::Error(format!(
                 "encoder {index} is outside 0-7"
             ))];
+        }
+        if self.pattern_mode() {
+            if index == 0 {
+                self.edit_sync(delta);
+            }
+            self.feedback_dirty = true;
+            return Vec::new();
         }
         if self.setup_screen() {
             self.edit_setup(index, delta);
@@ -1003,6 +1463,7 @@ impl Controller {
     pub fn panic(&mut self) -> Vec<OutputAction> {
         let mut actions = self.release_clip_hold();
         let held = std::mem::take(&mut self.held);
+        self.voices.clear();
         self.local_voices = 0;
         self.feedback_dirty = true;
         let mut channels: BTreeMap<(String, u8), ()> = BTreeMap::new();
@@ -1012,6 +1473,13 @@ impl Controller {
                 actions.push(OutputAction::Midi(MidiMessage::note_off(
                     port, *channel, note.note,
                 )));
+            }
+        }
+        for group in 0..GROUP_COUNT {
+            if self.playing[group].is_some() {
+                if let Some((port, channel)) = self.group_output(group) {
+                    channels.insert((port, channel), ());
+                }
             }
         }
         for (port, channel) in channels.keys() {
@@ -1840,8 +2308,9 @@ fn display_category(button: SilkButton) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::load_yaml;
-    use crate::model::{ControlId, SilkButton};
+    use crate::config::{load_patterns, load_yaml};
+    use crate::feedback::LedLevel;
+    use crate::model::{ControlId, GroupId, PatternEvent, PatternSlot, SilkButton, VelocityCurve};
 
     fn config_text() -> String {
         let notes: Vec<String> = (36..52).map(|note| note.to_string()).collect();
@@ -1894,6 +2363,28 @@ mod tests {
         Controller::new(load_yaml(&config_text()).expect("config"))
     }
 
+    fn with_slot(group: usize, pad: usize, note: u8, start: u32, length: u32, loop_ticks: u32) -> Controller {
+        let mut config = load_yaml(&config_text()).expect("config");
+        config.patterns[group].slots[pad] = Some(PatternSlot {
+            loop_ticks,
+            events: vec![PatternEvent {
+                note,
+                velocity: 100,
+                start,
+                length,
+            }],
+        });
+        Controller::new(config)
+    }
+
+    fn clocks(host: &mut Controller, count: u64) -> Vec<[u8; 3]> {
+        let mut bytes = Vec::new();
+        for _ in 0..count {
+            bytes.extend(midi_bytes(&host.handle(InputEvent::press(ControlId::Clock, 0, 0))));
+        }
+        bytes
+    }
+
     fn midi_bytes(actions: &[OutputAction]) -> Vec<[u8; 3]> {
         actions
             .iter()
@@ -1902,6 +2393,237 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_loaded_pattern_waits_and_plays_the_stored_note() {
+        let text = r#"{"groups":[{"slots":[{"loop":96,"events":[{"note":36,"velocity":100,"start":0,"length":24}]}]}]}"#;
+        let loaded = load_patterns(text).expect("patterns");
+        assert_eq!(loaded[0].first_filled(), Some(0));
+        assert!(loaded[0].slots[1].is_none());
+        let mut host = with_slot(0, 0, 36, 0, 24, 96);
+        host.octave[0] = 2;
+        let frame = crate::feedback::render(&host);
+        assert_eq!(frame.leds.pads[0].level, LedLevel::Dim);
+        assert!(!frame.leds.buttons[SilkButton::Play.index()]);
+        let started = host.handle(InputEvent::press(ControlId::Start, 0, 1));
+        assert_eq!(midi_bytes(&started), vec![[0x90, 36, 100]]);
+        assert!(crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
+        assert!(clocks(&mut host, 23).iter().all(|bytes| bytes[0] & 0xF0 != 0x80));
+        let off = clocks(&mut host, 1);
+        assert!(off.contains(&[0x80, 36, 0]));
+    }
+
+    #[test]
+    fn pattern_notes_ignore_scale_and_use_the_velocity_curve() {
+        let mut config = load_yaml(&config_text()).expect("config");
+        config.groups[GroupId::C.index()].velocity_curve = VelocityCurve::new(2.0).unwrap();
+        config.patterns[GroupId::C.index()].slots[0] = Some(PatternSlot {
+            loop_ticks: 96,
+            events: vec![PatternEvent {
+                note: 40,
+                velocity: 100,
+                start: 0,
+                length: 24,
+            }],
+        });
+        let mut host = Controller::new(config);
+        host.handle(InputEvent::press(ControlId::Group(GroupId::C), 1, 1));
+        host.handle(InputEvent::press(ControlId::OctaveUp, 1, 2));
+        let started = host.handle(InputEvent::press(ControlId::Start, 0, 3));
+        let bytes = midi_bytes(&started);
+        assert!(bytes.contains(&[0x92, 40, 79]), "{bytes:?}");
+        assert!(!bytes.iter().any(|message| message[1] != 40));
+    }
+
+    #[test]
+    fn one_bar_sync_holds_a_note_until_the_next_bar() {
+        let mut host = with_slot(0, 0, 36, 0, 24, 96);
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Pattern), 1, 1));
+        host.handle(InputEvent::delta(ControlId::Encoder(0), 19, 2));
+        assert_eq!(host.sync_label(), "immed");
+        host.handle(InputEvent::delta(ControlId::Encoder(0), 1, 3));
+        assert_eq!(host.sync_label(), "1 bar");
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Play), 1, 4));
+        assert!(crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
+        assert!(clocks(&mut host, 10).is_empty());
+        assert!(clocks(&mut host, 85).is_empty());
+        let started = clocks(&mut host, 1);
+        assert!(started.contains(&[0x90, 36, 100]), "{started:?}");
+    }
+
+    #[test]
+    fn sync_stops_at_the_ends_and_other_encoders_send_nothing() {
+        let mut host = with_slot(0, 0, 36, 0, 24, 96);
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Pattern), 1, 1));
+        let down = host.handle(InputEvent::delta(ControlId::Encoder(0), -40, 2));
+        assert!(down.is_empty());
+        assert_eq!(host.sync_label(), "immed");
+        for _ in 0..3 {
+            host.handle(InputEvent::delta(ControlId::Encoder(0), 20, 3));
+        }
+        assert_eq!(host.sync_label(), "4 bar");
+        host.handle(InputEvent::delta(ControlId::Encoder(0), 20, 4));
+        assert_eq!(host.sync_label(), "4 bar");
+        let other = host.handle(InputEvent::delta(ControlId::Encoder(3), 5, 5));
+        assert!(other.is_empty());
+        let shown = crate::feedback::render(&host);
+        assert!(shown.left_text.contains("4 bar"));
+        assert!(shown.screens[0].ink_count() > 0);
+    }
+
+    #[test]
+    fn mute_drops_sounding_notes_and_keeps_the_position() {
+        let mut config = load_yaml(&config_text()).expect("config");
+        config.patterns[0].slots[0] = Some(PatternSlot {
+            loop_ticks: 96,
+            events: vec![
+                PatternEvent { note: 36, velocity: 100, start: 0, length: 90 },
+                PatternEvent { note: 38, velocity: 100, start: 48, length: 10 },
+                PatternEvent { note: 40, velocity: 100, start: 0, length: 10 },
+            ],
+        });
+        let mut host = Controller::new(config);
+        let started = host.handle(InputEvent::press(ControlId::Start, 0, 1));
+        assert!(midi_bytes(&started).contains(&[0x90, 36, 100]));
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Mute), 1, 2));
+        let muted = host.handle(InputEvent::press(ControlId::Group(GroupId::A), 1, 3));
+        assert!(midi_bytes(&muted).contains(&[0x80, 36, 0]));
+        assert_eq!(
+            crate::feedback::render(&host).leds.groups[0].level,
+            LedLevel::Dim
+        );
+        let skipped = clocks(&mut host, 48);
+        assert!(!skipped.iter().any(|bytes| bytes[0] & 0xF0 == 0x90));
+        host.handle(InputEvent::press(ControlId::Group(GroupId::A), 1, 4));
+        host.handle(InputEvent::release(ControlId::Button(SilkButton::Mute), 5));
+        assert!(!crate::feedback::render(&host).leds.buttons[SilkButton::Mute.index()]);
+        let mut heard = false;
+        for _ in 0..96 {
+            if clocks(&mut host, 1).iter().any(|bytes| *bytes == [0x90, 36, 100] || *bytes == [0x90, 40, 100]) {
+                heard = true;
+                break;
+            }
+        }
+        assert!(heard);
+    }
+
+    #[test]
+    fn solo_restores_the_first_snapshot() {
+        let mut config = load_yaml(&config_text()).expect("config");
+        for group in 0..3 {
+            config.patterns[group].slots[0] = Some(PatternSlot {
+                loop_ticks: 96,
+                events: vec![PatternEvent { note: 36, velocity: 80, start: 0, length: 24 }],
+            });
+        }
+        let mut host = Controller::new(config);
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Mute), 1, 1));
+        host.handle(InputEvent::press(ControlId::Group(GroupId::C), 1, 2));
+        host.handle(InputEvent::release(ControlId::Button(SilkButton::Mute), 3));
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Solo), 1, 4));
+        host.handle(InputEvent::press(ControlId::Group(GroupId::A), 1, 5));
+        host.handle(InputEvent::press(ControlId::Group(GroupId::B), 1, 6));
+        host.handle(InputEvent::press(ControlId::Group(GroupId::B), 1, 7));
+        host.handle(InputEvent::release(ControlId::Button(SilkButton::Solo), 8));
+        assert!(!crate::feedback::render(&host).leds.buttons[SilkButton::Solo.index()]);
+        host.handle(InputEvent::press(ControlId::Group(GroupId::C), 1, 9));
+        assert_eq!(
+            crate::feedback::render(&host).leds.groups[GroupId::C.index()].level,
+            LedLevel::Dim
+        );
+        host.handle(InputEvent::press(ControlId::Group(GroupId::D), 1, 10));
+        assert_eq!(
+            crate::feedback::render(&host).leds.groups[GroupId::D.index()].level,
+            LedLevel::Bright
+        );
+    }
+
+    #[test]
+    fn an_empty_pad_stops_one_group_and_leaves_the_other() {
+        let mut host = with_slot(0, 0, 36, 0, 200, 96);
+        host.config.patterns[1].slots[0] = Some(PatternSlot {
+            loop_ticks: 96,
+            events: vec![PatternEvent { note: 40, velocity: 100, start: 0, length: 200 }],
+        });
+        host.selected[1] = Some(0);
+        let started = host.handle(InputEvent::press(ControlId::Start, 0, 1));
+        let bytes = midi_bytes(&started);
+        assert!(bytes.contains(&[0x90, 36, 100]));
+        assert!(bytes.contains(&[0x91, 40, 100]));
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Pattern), 1, 2));
+        let armed = host.handle(InputEvent::press(ControlId::Pad(1), 100, 3));
+        assert!(midi_bytes(&armed).is_empty());
+        let stopped = clocks(&mut host, 1);
+        assert!(stopped.contains(&[0x80, 36, 0]), "{stopped:?}");
+        assert!(!stopped.iter().any(|bytes| bytes[1] == 40 && bytes[0] & 0xF0 == 0x80));
+        host.handle(InputEvent::press(ControlId::Group(GroupId::B), 1, 4));
+        assert_eq!(host.active_page(), 0);
+    }
+
+    #[test]
+    fn pattern_pads_send_no_performance_notes_and_scene_keeps_pattern() {
+        let mut host = with_slot(0, 0, 36, 0, 24, 96);
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Pattern), 1, 1));
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Scene), 1, 2));
+        let frame = crate::feedback::render(&host);
+        assert!(frame.leds.buttons[SilkButton::Pattern.index()]);
+        assert!(frame.leds.buttons[SilkButton::Scene.index()]);
+        let pressed = host.handle(InputEvent::press(ControlId::Pad(0), 127, 3));
+        assert!(midi_bytes(&pressed).is_empty());
+        assert_eq!(frame.leds.pads[0].level, LedLevel::Dim);
+        let waiting = crate::feedback::render(&host);
+        assert_eq!(waiting.leds.pads[0].level, LedLevel::Bright);
+        assert_eq!(waiting.leds.pads[1].level, LedLevel::Off);
+    }
+
+    #[test]
+    fn midi_stop_releases_notes_and_cancels_a_wait() {
+        let mut host = with_slot(0, 0, 36, 0, 90, 96);
+        host.config.patterns[0].slots[0]
+            .as_mut()
+            .expect("slot")
+            .events
+            .push(PatternEvent {
+                note: 48,
+                velocity: 100,
+                start: 10,
+                length: 4,
+            });
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Pattern), 1, 1));
+        host.handle(InputEvent::delta(ControlId::Encoder(0), 20, 2));
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Play), 1, 3));
+        assert!(clocks(&mut host, 10).is_empty());
+        let stopped = host.handle(InputEvent::press(ControlId::Stop, 0, 4));
+        assert!(midi_bytes(&stopped).is_empty());
+        assert!(!crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
+        assert!(clocks(&mut host, 100).is_empty());
+        let again = host.handle(InputEvent::press(ControlId::Start, 0, 5));
+        assert!(midi_bytes(&again).contains(&[0x90, 36, 100]));
+        let off = host.handle(InputEvent::press(ControlId::Stop, 0, 6));
+        assert!(midi_bytes(&off).contains(&[0x80, 36, 0]));
+        assert!(!crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
+        assert!(clocks(&mut host, 5).is_empty());
+        host.handle(InputEvent::press(ControlId::Continue, 0, 7));
+        assert!(crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
+        let resumed = clocks(&mut host, 20);
+        assert!(resumed.contains(&[0x90, 48, 100]), "{resumed:?}");
+    }
+
+    #[test]
+    fn local_play_stops_on_the_bar() {
+        let mut host = with_slot(0, 0, 36, 0, 200, 96);
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Pattern), 1, 1));
+        host.handle(InputEvent::delta(ControlId::Encoder(0), 20, 2));
+        host.handle(InputEvent::press(ControlId::Start, 0, 3));
+        assert!(clocks(&mut host, 10).iter().all(|bytes| bytes[0] & 0xF0 != 0x80));
+        host.handle(InputEvent::press(ControlId::Button(SilkButton::Play), 1, 4));
+        assert!(crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
+        let waiting = clocks(&mut host, 85);
+        assert!(!waiting.iter().any(|bytes| bytes[0] & 0xF0 == 0x80));
+        let stopped = clocks(&mut host, 1);
+        assert!(stopped.contains(&[0x80, 36, 0]), "{stopped:?}");
+        assert!(!crate::feedback::render(&host).leds.buttons[SilkButton::Play.index()]);
     }
 
     #[test]
@@ -2125,7 +2847,7 @@ mod tests {
             2,
         ));
         let frame = crate::feedback::render(&host);
-        assert!(!frame.leds.buttons[SilkButton::Scene.index()]);
+        assert!(frame.leds.buttons[SilkButton::Scene.index()]);
         assert!(frame.leds.buttons[SilkButton::Pattern.index()]);
         host.handle(InputEvent::press(
             ControlId::Button(SilkButton::Volume),
@@ -2778,8 +3500,14 @@ mod tests {
         ));
         let lamps = crate::feedback::render(&host);
         assert!(lamps.leds.buttons[SilkButton::PadMode.index()]);
-        assert!(!lamps.leds.buttons[SilkButton::Scene.index()]);
+        assert!(lamps.leds.buttons[SilkButton::Scene.index()]);
         assert!(lamps.leds.buttons[SilkButton::Pattern.index()]);
+        host.handle(InputEvent::press(
+            ControlId::Button(SilkButton::Pattern),
+            1,
+            6,
+        ));
+        assert!(!host.pattern_mode());
 
         host.handle(InputEvent::press(
             ControlId::Button(SilkButton::PadMode),

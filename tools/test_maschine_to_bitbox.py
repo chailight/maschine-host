@@ -20,6 +20,7 @@ Groups recovered from america-is-many-things, in file order:
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import struct
 import sys
@@ -85,6 +86,44 @@ class StandInTests(unittest.TestCase):
         self.assertEqual(nested.resolved.read_bytes(), b"LONG")
         self.assertEqual(flat.resolved.read_bytes(), b"SHORT")
 
+    def test_shared_directory_suffix_is_a_sample_path(self):
+        wav_name = "Kick Loop.wav"
+        body = b"".join(
+            [
+                tool.encode_string("Kick Loop"),
+                bytes((1, 1, 1, len(f"Projects/Demo Samples/{wav_name}")))
+                + f"Projects/Demo Samples/{wav_name}".encode(),
+                tool.encode_string("Pattern 1"),
+            ]
+        )
+        path = self.root / "suffix.mxprj"
+        path.write_bytes(body)
+        folder = self.root / "suffix Samples"
+        folder.mkdir()
+        (folder / wav_name).write_bytes(b"RIFF")
+        project = tool.read_project(path)
+        sample = project.groups[0].sounds[0].samples[0]
+        self.assertEqual(sample.resolved, folder / wav_name)
+        self.assertEqual(project.missing, [])
+
+    def test_stored_path_with_spaces_is_used_when_no_sample_folder_exists(self):
+        library = self.root / "Native Instruments" / "Maschine 2"
+        library.mkdir(parents=True)
+        wav = library / "Kick.wav"
+        wav.write_bytes(b"RIFF")
+        body = b"".join(
+            [
+                tool.encode_string("Kick"),
+                tool.encode_string(str(wav)),
+                tool.encode_string("Pattern 1"),
+            ]
+        )
+        path = self.root / "spaced.mxprj"
+        path.write_bytes(body)
+        project = tool.read_project(path)
+        self.assertEqual(project.groups[0].sounds[0].samples[0].resolved, wav)
+        self.assertEqual(project.missing, [])
+
     def test_missing_sample_is_reported_and_others_remain(self):
         project = tool.read_project(self.project_path)
         self.assertTrue(any(path.endswith("Missing.wav") for path in project.missing))
@@ -104,6 +143,8 @@ class StandInTests(unittest.TestCase):
         self.assertTrue(arp.unsupported)
         self.assertEqual(arp.samples, [])
         self.assertFalse(any(name.startswith("Pattern") or name.startswith("Scene") for name in names))
+        for group in project.groups:
+            self.assertEqual(len(group.patterns), 16)
 
 
 class ExportTests(unittest.TestCase):
@@ -297,7 +338,10 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), before)
         packed = dest / "PRESETS" / "one"
         self.assertTrue((packed / "preset.xml").is_file())
-        self.assertEqual(sorted(path.name for path in packed.iterdir()), ["Kick", "preset.xml"])
+        self.assertEqual(
+            sorted(path.name for path in packed.iterdir()),
+            ["Kick", "patterns.json", "preset.xml"],
+        )
         self.assertTrue((packed / "Kick" / "Kick.wav").is_file())
         self.assertFalse((dest / "one").exists())
         self.assertEqual((packed / "Kick" / "Kick.wav").read_bytes(), (report.samples / "Kick" / "Kick.wav").read_bytes())
@@ -319,7 +363,10 @@ class ExportTests(unittest.TestCase):
         (card / "keep.txt").write_text("stay")
         tool.export_preset(tool.read_project(path), None, card)
         preset = card / "PRESETS" / "one"
-        self.assertEqual(sorted(item.name for item in preset.iterdir()), ["Kick", "preset.xml"])
+        self.assertEqual(
+            sorted(item.name for item in preset.iterdir()),
+            ["Kick", "patterns.json", "preset.xml"],
+        )
         self.assertTrue((preset / "Kick" / "Kick.wav").is_file())
         self.assertFalse(list(preset.glob("*.wav")))
         self.assertFalse((card / "one").exists())
@@ -553,6 +600,140 @@ class ExampleProjectTests(unittest.TestCase):
             self.assertFalse((root / "card" / "america-is-many-things").exists())
         reread = tool.read_project(EXAMPLE)
         self.assertFalse(any(sound.name == "Arp Tired" and sound.samples for group in reread.groups for sound in group.sounds))
+
+    def test_example_bass_pattern_is_the_real_slot(self):
+        project = tool.read_project(EXAMPLE)
+        self.assertFalse(any(name.startswith("Pattern") or name.startswith("Scene") for name in sound_names(project)))
+        for group in project.groups:
+            self.assertEqual(len(group.patterns), 16)
+        bass = project.groups[0].patterns[0]
+        self.assertIsNotNone(bass)
+        self.assertEqual(bass.loop, 384)
+        self.assertEqual(
+            [(event.note, event.velocity, event.start, event.length) for event in bass.events],
+            [
+                (55, 100, 0, 6),
+                (55, 100, 18, 6),
+                (60, 100, 96, 6),
+                (60, 100, 180, 6),
+                (55, 100, 192, 6),
+                (55, 100, 210, 6),
+                (60, 100, 372, 6),
+            ],
+        )
+        self.assertTrue(all(slot is None for slot in project.groups[0].patterns[1:]))
+        bright = project.groups[1].patterns[2]
+        self.assertIsNotNone(bright)
+        self.assertEqual(bright.loop, 1152)
+        self.assertEqual(
+            [(event.note, event.start, event.length) for event in bright.events],
+            [
+                (70, 0, 5),
+                (71, 192, 5),
+                (70, 199, 4),
+                (70, 288, 5),
+                (73, 336, 6),
+                (71, 480, 5),
+                (70, 487, 4),
+                (70, 576, 5),
+                (71, 768, 6),
+                (70, 775, 4),
+                (70, 864, 5),
+                (73, 912, 6),
+                (71, 1056, 5),
+                (70, 1063, 4),
+            ],
+        )
+        self.assertTrue(all(project.groups[1].patterns[slot] is None for slot in (0, 1)))
+        arp = project.groups[2].patterns[0]
+        self.assertEqual([(event.note, event.start) for event in arp.events], [(58, 1), (57, 480)])
+        kit = next(group for group in project.groups if group.name == "Abbrand Kit").patterns[0]
+        self.assertEqual(sorted({event.note for event in kit.events}), [48, 55, 56])
+        self.assertEqual(sum(event.note == 48 for event in kit.events), 8)
+        self.assertEqual(sum(event.note == 55 for event in kit.events), 4)
+        self.assertEqual(sum(event.note == 56 for event in kit.events), 12)
+        self.assertTrue(all(event.start < kit.loop for event in kit.events))
+
+
+def _pattern_bytes(note: int, velocity: int, start: int, length: int, loop: int) -> bytes:
+    def tagged(value: int) -> bytes:
+        if value == 0:
+            return bytes((0,))
+        if value < 256:
+            return bytes((1, value))
+        return bytes((2,)) + value.to_bytes(2, "little")
+
+    event = b"".join(
+        [
+            tagged(start),
+            tagged(132),
+            tagged(2000),
+            tagged(2001),
+            tagged(2002),
+            tagged(0),
+            tagged(length),
+            tagged(note),
+            tagged(velocity),
+            tagged(2003),
+        ]
+    )
+    header = b"".join([tagged(1000 + index) for index in range(4)] + [tagged(0), tagged(loop), tagged(loop)])
+    return event + tool.encode_string("Pattern 1") + header
+
+
+class PatternTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.template_hash = hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()
+
+    def test_one_note_is_kept_and_a_dry_group_stays_out_of_the_file(self):
+        body = b"".join(
+            [
+                tool.encode_string("Kick"),
+                tool.encode_string("/archive/Kick.wav"),
+                _pattern_bytes(36, 100, 0, 480, 1920),
+                tool.encode_string("Scene 1"),
+                tool.encode_string("Dry"),
+                tool.encode_string("box:VST3:dry"),
+                _pattern_bytes(48, 90, 0, 480, 1920),
+            ]
+        )
+        path = self.root / "kit.mxprj"
+        path.write_bytes(body)
+        folder = self.root / "kit Samples"
+        folder.mkdir()
+        (folder / "Kick.wav").write_bytes(b"RIFF")
+        source = path.read_bytes()
+        template = TEMPLATE.read_bytes()
+        project = tool.read_project(path)
+        self.assertFalse(any(name.startswith("Pattern") or name.startswith("Scene") for name in sound_names(project)))
+        kick = project.groups[0]
+        self.assertEqual(len(kick.patterns), 16)
+        slot = kick.patterns[0]
+        self.assertEqual([(event.note, event.velocity, event.start, event.length) for event in slot.events], [(36, 100, 0, 12)])
+        self.assertEqual(slot.loop, 48)
+        self.assertTrue(all(item is None for item in kick.patterns[1:]))
+        dry = next(group for group in project.groups if any(sound.name == "Dry" for sound in group.sounds))
+        self.assertTrue(dry.has_patterns())
+        self.assertEqual(dry.sampled_sounds(), [])
+        report = tool.export_preset(project, self.root / "out")
+        self.assertEqual(path.read_bytes(), source)
+        self.assertEqual(TEMPLATE.read_bytes(), template)
+        self.assertEqual(hashlib.sha256(TEMPLATE.read_bytes()).hexdigest(), self.template_hash)
+        preset = (report.output / "preset.xml").read_text()
+        self.assertNotIn("sequencer", preset.lower())
+        self.assertNotIn("Pattern", preset)
+        document = json.loads((report.output / "patterns.json").read_text())
+        self.assertEqual(len(document["groups"]), 1)
+        slots = document["groups"][0]["slots"]
+        self.assertEqual(len(slots), 16)
+        self.assertEqual(slots[0]["loop"], 48)
+        self.assertEqual(slots[0]["events"], [{"note": 36, "velocity": 100, "start": 0, "length": 12}])
+        self.assertTrue(all(slot is None for slot in slots[1:]))
+        self.assertNotIn("Dry", json.dumps(document))
+        self.assertIn("Dry", report.skipped_groups)
 
 
 if __name__ == "__main__":

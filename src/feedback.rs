@@ -93,7 +93,13 @@ pub fn render(controller: &Controller) -> FeedbackFrame {
     } else {
         let group = &controller.config.groups[controller.active_group.index()];
         let page = &controller.config.encoder_pages[controller.active_page];
-        let (left, right) = if controller.setup_screen() {
+        let (left, right) = if controller.pattern_mode() {
+            let sync = controller.sync_label();
+            (
+                format!("PATTERN\n{}  {}\n{sync}", group.id, group.label),
+                format!("PATTERN\n{sync}"),
+            )
+        } else if controller.setup_screen() {
             let columns = controller.setup_columns();
             (
                 format!(
@@ -190,7 +196,7 @@ fn leds_for(controller: &Controller) -> LedFrame {
     let selected = controller.active_group;
     for id in GroupId::ALL {
         let color = controller.config.groups[id.index()].color;
-        let bright = id == selected;
+        let bright = id == selected && !controller.group_is_muted(id);
         frame.groups[id.index()] = GroupLed {
             level: if bright {
                 LedLevel::Bright
@@ -202,6 +208,22 @@ fn leds_for(controller: &Controller) -> LedFrame {
     }
     let pad_color = controller.config.groups[selected.index()].color;
     for pad in 0..PAD_COUNT {
+        if controller.pattern_mode() {
+            let (level, bright) = match controller.pattern_pad_state(pad) {
+                None => (LedLevel::Off, false),
+                Some(false) => (LedLevel::Dim, false),
+                Some(true) => (LedLevel::Bright, true),
+            };
+            frame.pads[pad] = PadLed {
+                level,
+                color: if level == LedLevel::Off {
+                    OFF_COLOR
+                } else {
+                    shade(pad_color, bright)
+                },
+            };
+            continue;
+        }
         let bright = controller.held.iter().any(|note| note.pad as usize == pad);
         frame.pads[pad] = PadLed {
             level: if bright {
@@ -226,6 +248,13 @@ const VALUE_MARK: usize = 8;
 const UNIT_PITCH: usize = LABEL_Y - SCOPE_Y;
 
 fn draw_encoder_panels(screens: &mut [MonoScreen; SCREEN_COUNT], controller: &Controller) {
+    if controller.pattern_mode() {
+        for screen in screens.iter_mut() {
+            draw_span(screen, 4, 8, "PATTERN", None);
+            draw_span(screen, 4, 28, controller.sync_label(), None);
+        }
+        return;
+    }
     if controller.setup_screen() {
         draw_setup_panels(screens, controller);
         return;
